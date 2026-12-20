@@ -29,11 +29,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -92,6 +94,8 @@ private enum class DeckIcon(val label: String) {
     Previous("Предыдущий файл"), Next("Следующий файл")
 }
 
+private data class LikeRequest(val action: String, val fromSwipe: Boolean)
+
 private fun String.isDeckPaid() = '⭐' in this || "🌟" in this
 
 private fun String.deckIcon(): DeckIcon? = when (trim().replace("\uFE0F", "")) {
@@ -103,20 +107,21 @@ private fun String.deckIcon(): DeckIcon? = when (trim().replace("\uFE0F", "")) {
 }
 
 @Composable
-internal fun Deck(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid: () -> Unit) {
+internal fun Deck(card: Card, busy: Boolean, preferences: Preferences, onSend: (String) -> Unit, onPaid: () -> Unit) {
     key(card.id) {
-        DeckCard(card, busy, onSend, onPaid)
+        DeckCard(card, busy, preferences, onSend, onPaid)
     }
 }
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid: () -> Unit) {
+private fun DeckCard(card: Card, busy: Boolean, preferences: Preferences, onSend: (String) -> Unit, onPaid: () -> Unit) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val latestBusy by rememberUpdatedState(busy)
     val latestButtons by rememberUpdatedState(card.buttons)
     val latestSend by rememberUpdatedState(onSend)
+    val latestPreferences by rememberUpdatedState(preferences)
     val motion = remember { Animatable(0f) }
     val entrance = remember { Animatable(0f) }
     var width by remember { mutableFloatStateOf(0f) }
@@ -127,6 +132,7 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
     var expanded by remember { mutableStateOf(false) }
     var captionSheet by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
+    var pendingLike by remember { mutableStateOf<LikeRequest?>(null) }
     val index = selected.coerceIn(0, card.media.lastIndex.coerceAtLeast(0))
     val path = card.media.getOrNull(index)
     val video = path?.substringAfterLast('.', "")?.lowercase() in videoExtensions
@@ -142,9 +148,9 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
         if (!locked && target in card.media.indices) selected = target
     }
 
-    fun react(requested: String?) {
+    fun react(requested: String?, fromSwipe: Boolean = false) {
         if (locked) return
-        val action = requested.takeUnless { latestBusy }
+        val action = requested?.takeIf { !latestBusy && it in latestButtons }
         if (action?.isDeckPaid() == true) {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             onPaid()
@@ -159,7 +165,9 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
             drag = 0f
             try {
                 if (action != null) {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (!fromSwipe || latestPreferences.swipeHaptics) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    }
                     if (flying) {
                         val direction = if (icon == DeckIcon.Cross) -1 else 1
                         motion.animateTo(width * 1.24f * direction, tween(220, easing = FastOutSlowInEasing))
@@ -179,7 +187,20 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
         }
     }
 
-    LaunchedEffect(busy) {
+    fun requestReaction(requested: String?, fromSwipe: Boolean = false) {
+        if (locked || pendingLike != null) return
+        if (requested != null && !latestBusy && requested in latestButtons &&
+            requested.deckIcon() == DeckIcon.Heart && latestPreferences.confirmLikes
+        ) {
+            drag = 0f
+            pendingLike = LikeRequest(requested, fromSwipe)
+        } else {
+            react(requested, fromSwipe)
+        }
+    }
+
+    LaunchedEffect(busy, card.buttons) {
+        if (busy || pendingLike?.action?.let { it !in card.buttons } == true) pendingLike = null
         if (busy) react(null)
     }
 
@@ -188,7 +209,7 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
         actionOrder.mapNotNull { icon -> card.buttons.firstOrNull { it.deckIcon() == icon }?.let { icon to it } }
     }
     val extras = remember(card.buttons) { card.buttons.filter { button -> actions.none { it.second == button } }.distinct() }
-    val controlsEnabled = !busy && !locked
+    val controlsEnabled = !busy && !locked && pendingLike == null
 
     Column(Modifier.fillMaxSize().background(deckBackground).clipToBounds()) {
         BoxWithConstraints(
@@ -207,9 +228,9 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
                     if (!canSwipe || busy) return@pointerInput
                     detectHorizontalDragGestures(
                         onDragCancel = { react(null) },
-                        onDragEnd = { react(swipeAction(drag, width, latestButtons)) }
+                        onDragEnd = { requestReaction(swipeAction(drag, width, latestButtons), fromSwipe = true) }
                     ) { change, amount ->
-                        if (!locked) {
+                        if (!locked && pendingLike == null) {
                             change.consume()
                             drag = (drag + amount).coerceIn(-width, width)
                         }
@@ -270,7 +291,7 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
                         for (action in extras) {
                             DropdownMenuItem(text = { Text(action) }, onClick = {
                                 menuOpen = false
-                                react(action)
+                                requestReaction(action)
                             })
                         }
                     }
@@ -322,10 +343,26 @@ private fun DeckCard(card: Card, busy: Boolean, onSend: (String) -> Unit, onPaid
                             else -> Color(0xFFFFEFEC)
                         },
                         if (icon == DeckIcon.Heart) Color.White else deckWine
-                    ) { react(action) }
+                    ) { requestReaction(action) }
                 }
             }
         }
+    }
+    val like = pendingLike
+    if (like != null) {
+        AlertDialog(
+            onDismissRequest = { pendingLike = null },
+            title = { Text("Отправить лайк?") },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    if (pendingLike == like) {
+                        pendingLike = null
+                        react(like.action, fromSwipe = like.fromSwipe)
+                    }
+                }) { Text("Отправить") }
+            },
+            dismissButton = { TextButton(onClick = { pendingLike = null }) { Text("Отмена") } }
+        )
     }
     if (captionSheet) {
         ModalBottomSheet(

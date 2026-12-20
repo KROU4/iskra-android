@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Surface
 import android.view.TextureView
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.setContent
@@ -35,6 +36,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -91,37 +93,61 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val settings = IskraPreferences(this)
+        var preferences by mutableStateOf(settings.load())
+        applyPrivacy(preferences.secureScreen)
         Session.init(applicationContext)
         setContent {
             MaterialTheme(colorScheme = palette) {
                 val screen by Session.state
-                IskraApp(screen)
+                IskraApp(screen, preferences) { updated ->
+                    settings.save(updated)
+                    applyPrivacy(updated.secureScreen)
+                    preferences = updated
+                }
             }
         }
+    }
+
+    private fun applyPrivacy(secure: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_SECURE
+        if (secure) window.addFlags(flag) else window.clearFlags(flag)
     }
 }
 
 @Composable
-private fun IskraApp(screen: Screen) {
+private fun IskraApp(screen: Screen, preferences: Preferences, onPreferencesChanged: (Preferences) -> Unit) {
     val context = LocalContext.current
     val telegram = Session.tg
     val openBot = { context.openLink(BotUrl) }
     var showLogout by remember { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showUpdates by rememberSaveable { mutableStateOf(false) }
 
     Surface(color = Cream, modifier = Modifier.fillMaxSize()) {
         Column(
             Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            AppHeader(screen, telegram::refresh, openBot, onLogout = { showLogout = true })
+            AppHeader(
+                screen, telegram::refresh, openBot,
+                onSettings = { showSettings = true },
+                onLogout = { showLogout = true },
+                onUpdates = { showUpdates = true }
+            )
+            UpdateBanner(showUpdates, onVisibility = { showUpdates = it })
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                 if (screen.step == "ready") {
-                    Feed(screen, openBot, telegram::send)
+                    Feed(screen, preferences, openBot, telegram::send)
                 } else {
                     key(screen.step) { Login(screen, telegram::login, telegram::answer) }
                 }
             }
         }
+    }
+
+    if (showSettings) {
+        SettingsDialog(preferences, onPreferencesChanged, onDismiss = { showSettings = false })
     }
 
     if (showLogout && screen.step != "keys") {
@@ -142,7 +168,14 @@ private fun IskraApp(screen: Screen) {
 }
 
 @Composable
-private fun AppHeader(screen: Screen, refresh: () -> Unit, openBot: () -> Unit, onLogout: () -> Unit) {
+private fun AppHeader(
+    screen: Screen,
+    refresh: () -> Unit,
+    openBot: () -> Unit,
+    onSettings: () -> Unit,
+    onLogout: () -> Unit,
+    onUpdates: () -> Unit
+) {
     var expanded by remember(screen.step) { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 16.dp),
@@ -152,17 +185,21 @@ private fun AppHeader(screen: Screen, refresh: () -> Unit, openBot: () -> Unit, 
         SparkMark(Modifier.size(32.dp))
         Text("Искра", color = Ink, fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Black, fontSize = 25.sp)
         Spacer(Modifier.weight(1f))
-        if (screen.step == "ready") {
-            Box {
-                IconButton(onClick = { expanded = true }) {
-                    Canvas(Modifier.size(24.dp).semantics { contentDescription = "Ещё действия" }) {
-                        for (position in listOf(.24f, .5f, .76f)) {
-                            drawCircle(Ink, 1.65.dp.toPx(), Offset(size.width * position, size.height / 2))
-                        }
+        val signedIn = screen.step == "ready"
+        if (!signedIn && screen.step != "keys") {
+            TextButton(onClick = onLogout, enabled = !screen.busy) { Text("Сменить API-ключи", color = DeepCoral) }
+        }
+        Box {
+            IconButton(onClick = { expanded = true }) {
+                Canvas(Modifier.size(24.dp).semantics { contentDescription = "Ещё действия" }) {
+                    for (position in listOf(.24f, .5f, .76f)) {
+                        drawCircle(Ink, 1.65.dp.toPx(), Offset(size.width * position, size.height / 2))
                     }
                 }
-                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                    DropdownMenuItem(text = { Text("Обновить") }, enabled = !screen.busy, onClick = {
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                if (signedIn) {
+                    DropdownMenuItem(text = { Text("Обновить анкеты") }, enabled = !screen.busy, onClick = {
                         expanded = false
                         refresh()
                     })
@@ -170,14 +207,19 @@ private fun AppHeader(screen: Screen, refresh: () -> Unit, openBot: () -> Unit, 
                         expanded = false
                         openBot()
                     })
+                }
+                DropdownMenuItem(text = { Text("Настройки") }, onClick = {
+                    expanded = false
+                    onSettings()
+                })
+                UpdateMenuItem(closeMenu = { expanded = false }, onOpen = onUpdates)
+                if (signedIn) {
                     DropdownMenuItem(text = { Text("Выйти", color = DeepCoral) }, enabled = !screen.busy, onClick = {
                         expanded = false
                         onLogout()
                     })
                 }
             }
-        } else if (screen.step != "keys") {
-            TextButton(onClick = onLogout, enabled = !screen.busy) { Text("Сменить API-ключи", color = DeepCoral) }
         }
     }
 }
@@ -285,7 +327,7 @@ private fun Login(screen: Screen, login: (Int, String) -> Unit, answer: (String)
 }
 
 @Composable
-private fun Feed(screen: Screen, openBot: () -> Unit, send: (String, Long) -> Unit) {
+private fun Feed(screen: Screen, preferences: Preferences, openBot: () -> Unit, send: (String, Long) -> Unit) {
     val card = screen.card
     var telegramAction by remember(card?.id) { mutableStateOf(false) }
     var telegramTarget by remember(card?.id) { mutableStateOf<String?>(null) }
@@ -318,7 +360,10 @@ private fun Feed(screen: Screen, openBot: () -> Unit, send: (String, Long) -> Un
                         Text("Действия в Telegram ↗")
                     }
                     Box(Modifier.weight(1f)) {
-                        Deck(card, screen.busy, chooseAction, onPaid = { telegramTarget = null; telegramAction = true })
+                        Deck(card, screen.busy, preferences, chooseAction, onPaid = {
+                            telegramTarget = null
+                            telegramAction = true
+                        })
                         if (screen.error.isNotBlank()) {
                             Box(Modifier.align(Alignment.TopCenter).padding(12.dp)) { ErrorMessage(screen.error) }
                         }
